@@ -2,15 +2,14 @@
     .name = .zigxll_connectors_nats,
     .version = "1.0.4",
     .fingerprint = 0xb6540fdceb81f5c9,
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .xll = .{
-            .url = "https://github.com/alexjreid/zigxll/archive/refs/tags/v0.4.0.tar.gz",
-            .hash = "xll-0.4.0-rzwxccBFGgCIIwmkLUxsOSbxe_0d16yMRFzSbfNsSs08",
+            .url = "https://github.com/alexjreid/zigxll/archive/refs/tags/v0.5.1.tar.gz",
+            .hash = "xll-0.5.1-rzwxccheGgBkxxSP3y0NRVckrDuiW7LNtHReCbQQEeiE",
         },
         .nats = .{
-            .url = "git+https://github.com/AlexJReid/nats.zig#v0.1.0-alexjreid.1",
-            .hash = "nats_alexjreid-0.1.0-alexjreid.1-LXpHQpuKHwChXVni6qNSMrOJOhozpzqHB5YWCrat-hmR",
+            .path = "vendor/nats.zig",
         },
     },
     .paths = .{

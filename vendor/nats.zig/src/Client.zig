@@ -97,20 +97,32 @@ pub const MsgHandler = struct {
     }
 };
 
-/// Checks if a file descriptor is valid using fcntl.
-/// Returns false for negative fds or closed fds.
-/// Used to guard shutdown/close calls that panic on
-/// BADF in debug mode (Io.Threaded treats as bug).
-fn isValidFd(fd: std.posix.fd_t) bool {
-    if (builtin.os.tag == .windows)
-        return @intFromPtr(fd) != std.math.maxInt(usize);
+/// Shutdown the stream's read side iff it is currently open.
+/// Serializes against io_task's reconnect lifecycle via stream_mutex,
+/// so we never call shutdown on an fd that io_task has closed.
+/// Io.Threaded.netShutdownPosix panics in debug on BADF/NOTSOCK/INVAL,
+/// so the flag check must be inside the lock.
+fn shutdownRecvIfOpen(self: *Client) void {
+    self.stream_mutex.lockUncancelable(self.io);
+    defer self.stream_mutex.unlock(self.io);
+    if (self.stream_open) {
+        self.stream.shutdown(self.io, .recv) catch {};
+    }
+}
 
-    if (fd < 0) return false;
-    const F_GETFD = 1;
-    const rc = std.posix.system.fcntl(fd, F_GETFD, 0);
-    // fcntl returns the fd flags on success, or a
-    // large unsigned value (wrapped errno) on failure
-    return rc < 0x1000;
+/// Close the stream iff it is currently open. Clears the flag so a
+/// subsequent close is a no-op (deinit is documented as idempotent).
+/// Caller must hold exclusive ownership of `self.stream` reassignment
+/// -- either io_task has exited (deinit / drain), or the caller IS
+/// io_task (cleanupForReconnect, tryConnect's errdefer). stream_mutex
+/// protects the close itself, not stream reassignment.
+fn closeIfOpen(self: *Client) void {
+    self.stream_mutex.lockUncancelable(self.io);
+    defer self.stream_mutex.unlock(self.io);
+    if (self.stream_open) {
+        self.stream.close(self.io);
+        self.stream_open = false;
+    }
 }
 
 /// Gets current monotonic time in nanoseconds.
@@ -581,11 +593,11 @@ pub fn parseUrl(url: []const u8) error{InvalidUrl}!ParsedUrl {
     var user: ?[]const u8 = null;
     var pass: ?[]const u8 = null;
 
-    if (std.mem.indexOf(u8, remaining, "@")) |at_pos| {
+    if (std.mem.find(u8, remaining, "@")) |at_pos| {
         const auth = remaining[0..at_pos];
         remaining = remaining[at_pos + 1 ..];
 
-        if (std.mem.indexOf(u8, auth, ":")) |colon_pos| {
+        if (std.mem.find(u8, auth, ":")) |colon_pos| {
             user = auth[0..colon_pos];
             pass = auth[colon_pos + 1 ..];
         } else {
@@ -599,7 +611,7 @@ pub fn parseUrl(url: []const u8) error{InvalidUrl}!ParsedUrl {
     var port: u16 = 4222;
 
     if (remaining[0] == '[') {
-        const end = std.mem.indexOfScalar(u8, remaining, ']') orelse
+        const end = std.mem.findScalar(u8, remaining, ']') orelse
             return error.InvalidUrl;
         host = remaining[1..end];
         const after = remaining[end + 1 ..];
@@ -686,7 +698,7 @@ free_slots: [MAX_SUBSCRIPTIONS]u16,
 parser: Parser = .{},
 server_info: ?ServerInfo = null,
 state: State = .connecting,
-sub_ptrs: [MAX_SUBSCRIPTIONS]?*Sub = [_]?*Sub{null} ** MAX_SUBSCRIPTIONS,
+sub_ptrs: [MAX_SUBSCRIPTIONS]?*Sub = @splat(null),
 free_count: u16 = MAX_SUBSCRIPTIONS,
 next_sid: u64 = 1,
 /// Serializes reader-task routing with unsubscribe/deinit so a
@@ -731,7 +743,7 @@ return_queue_buf: [][]u8 = undefined,
 server_pool: connection.ServerPool = undefined,
 server_pool_initialized: bool = false,
 sub_backups: [MAX_SUBSCRIPTIONS]SubBackup =
-    [_]SubBackup{.{}} ** MAX_SUBSCRIPTIONS,
+    @splat(.{}),
 sub_backup_count: u16 = 0,
 reconnect_attempt: u32 = 0,
 original_url: [256]u8 = undefined,
@@ -777,6 +789,13 @@ last_error_msg_len: u8 = 0,
 
 // Background I/O task infrastructure
 write_mutex: Io.Mutex = .init,
+/// Serializes lifecycle ops on `stream` (open/close/shutdown/reassign).
+/// Innermost lock — never nested with any other client mutex.
+/// Order: sub_mutex -> read_mutex -> write_mutex -> stream_mutex.
+stream_mutex: Io.Mutex = .init,
+/// True iff `stream` currently holds a live, owned fd.
+/// Only mutated while holding `stream_mutex`.
+stream_open: bool = false,
 /// Future for background I/O task (for proper cancellation in deinit).
 io_task_future: ?Io.Future(void) = null,
 
@@ -840,7 +859,7 @@ pub fn connect(
     client.server_info = null;
     client.parser = .{};
     client.state = .connecting;
-    client.sub_ptrs = [_]?*Sub{null} ** MAX_SUBSCRIPTIONS;
+    client.sub_ptrs = @splat(null);
     client.free_count = MAX_SUBSCRIPTIONS;
     client.next_sid = 1;
     client.read_mutex = .init;
@@ -858,7 +877,7 @@ pub fn connect(
     // Initialize reconnection state
     client.server_pool = undefined;
     client.server_pool_initialized = false;
-    client.sub_backups = [_]SubBackup{.{}} ** MAX_SUBSCRIPTIONS;
+    client.sub_backups = @splat(.{});
     client.sub_backup_count = 0;
     client.reconnect_attempt = 0;
     client.original_url = undefined;
@@ -883,6 +902,8 @@ pub fn connect(
 
     // Initialize background I/O task infrastructure
     client.write_mutex = .init;
+    client.stream_mutex = .init;
+    client.stream_open = false;
     client.io_task_future = null;
     client.publish_ring_buf = null;
 
@@ -943,7 +964,8 @@ pub fn connect(
     }
 
     client.stream = try connectToHost(io, parsed.host, parsed.port);
-    errdefer client.stream.close(io);
+    client.stream_open = true;
+    errdefer client.closeIfOpen();
 
     // TCP_NODELAY
     const enable: u32 = 1;
@@ -954,7 +976,7 @@ pub fn connect(
         std.posix.setsockopt(
             client.stream.socket.handle,
             std.posix.IPPROTO.TCP,
-            std.posix.TCP.NODELAY,
+            defaults.Posix.tcp_nodelay,
             std.mem.asBytes(&enable),
         ) catch {
             client.tcp_nodelay_set = false;
@@ -2358,10 +2380,9 @@ pub fn forceReconnect(self: *Client) !void {
     // Shutdown read only -- in-flight writes stay safe.
     // io_task sees EndOfStream, enters handleDisconnect
     // which calls cleanupForReconnect for full close
-    // with write_mutex. Guard: fd may be invalid.
-    if (isValidFd(self.stream.socket.handle)) {
-        self.stream.shutdown(self.io, .recv) catch {};
-    }
+    // with write_mutex. Guarded by stream_mutex so we
+    // never shutdown an fd io_task has already closed.
+    self.shutdownRecvIfOpen();
 }
 
 /// Gracefully drains with a timeout.
@@ -2433,8 +2454,7 @@ fn ensureRespMux(self: *Client) !void {
     defer allocator.free(base);
     assert(base.len > 0);
 
-    const prefix = try std.fmt.allocPrint(
-        allocator,
+    const prefix = try allocator.print(
         "{s}.",
         .{base},
     );
@@ -2442,7 +2462,7 @@ fn ensureRespMux(self: *Client) !void {
 
     // wildcard = "<base>.*" — the trailing dot is in prefix already.
     var wildcard_buf: [256]u8 = undefined;
-    const wildcard = std.fmt.bufPrint(
+    const wildcard = std.mem.print(
         &wildcard_buf,
         "{s}*",
         .{prefix},
@@ -2496,7 +2516,7 @@ fn requestPrepReply(
         self.resp_mux.next_token.fetchAdd(1, .monotonic),
     );
 
-    const reply = std.fmt.bufPrint(
+    const reply = std.mem.print(
         reply_buf,
         "{s}{s}",
         .{ self.resp_mux.prefix.?, token },
@@ -2816,18 +2836,16 @@ pub fn drain(self: *Client) !DrainResult {
     self.pushEvent(.{ .draining = {} });
 
     State.atomicStore(&self.state, .closed);
-    // Shutdown read to unblock io_task. Guard: fd may
-    // already be closed by io_task during disconnect.
-    if (isValidFd(self.stream.socket.handle)) {
-        self.stream.shutdown(self.io, .recv) catch {};
-    }
+    // Shutdown read to unblock io_task. stream_mutex serializes
+    // against io_task closing the fd during reconnect.
+    self.shutdownRecvIfOpen();
     // Wait for io_task to exit
     if (self.io_task_future) |*future| {
         _ = future.cancel(self.io);
         self.io_task_future = null;
     }
-    // Full close -- io_task exited
-    self.stream.close(self.io);
+    // Full close -- io_task exited, no concurrent reassignment.
+    self.closeIfOpen();
 
     if (self.server_info) |*info| {
         info.deinit(alloc);
@@ -2959,7 +2977,7 @@ pub fn checkCompatibility(
 
     // Parse patch (strip suffix like "-beta" if present)
     var patch_clean = patch_str;
-    if (std.mem.indexOfScalar(u8, patch_str, '-')) |idx| {
+    if (std.mem.findScalar(u8, patch_str, '-')) |idx| {
         patch_clean = patch_str[0..idx];
     }
     const patch = std.fmt.parseInt(u16, patch_clean, 10) catch 0;
@@ -3097,7 +3115,7 @@ pub fn connectedAddr(
         assert(info.port > 0);
 
         // Format "host:port" into buffer
-        const result = std.fmt.bufPrint(buf, "{s}:{d}", .{
+        const result = std.mem.print(buf, "{s}:{d}", .{
             info.host,
             info.port,
         }) catch return null;
@@ -3119,7 +3137,7 @@ pub fn connectedUrlRedacted(
     const url = self.original_url[0..self.original_url_len];
 
     // Check if URL has credentials (look for @ in URL)
-    const at_pos = std.mem.indexOf(u8, url, "@") orelse {
+    const at_pos = std.mem.find(u8, url, "@") orelse {
         // No credentials, return as-is
         if (buf.len < url.len) return null;
         @memcpy(buf[0..url.len], url);
@@ -3135,7 +3153,7 @@ pub fn connectedUrlRedacted(
     }
 
     const auth_part = url[prefix_len..at_pos];
-    const colon_pos = std.mem.indexOf(u8, auth_part, ":") orelse {
+    const colon_pos = std.mem.find(u8, auth_part, ":") orelse {
         // No password (just token or user), return as-is
         if (buf.len < url.len) return null;
         @memcpy(buf[0..url.len], url);
@@ -3446,15 +3464,11 @@ pub fn deinit(self: *Client) void {
     const was_open = State.atomicLoad(&self.state) != .closed;
     State.atomicStore(&self.state, .closed);
 
-    // 2. Shutdown read side only -- unblocks fillMore()
-    //    Write fd stays valid for in-flight writes.
-    //    Guard: fd may already be closed by io_task during
-    //    disconnect or failed reconnect. BADF panics in
-    //    debug mode (Io.Threaded treats it as programmer
-    //    bug, not catchable). Validate fd before syscall.
-    if (was_open and isValidFd(self.stream.socket.handle)) {
-        self.stream.shutdown(self.io, .recv) catch {};
-    }
+    // 2. Shutdown read side only -- unblocks fillMore().
+    //    stream_mutex serializes against io_task closing the fd
+    //    in cleanupForReconnect; closeIfOpen below handles the
+    //    case where io_task already owns/closed the fd.
+    if (was_open) self.shutdownRecvIfOpen();
 
     // 3. Wait for io_task to exit (no concurrent writers after)
     if (self.io_task_future) |*future| {
@@ -3462,10 +3476,8 @@ pub fn deinit(self: *Client) void {
         self.io_task_future = null;
     }
 
-    // 4. Full close -- io_task exited, no concurrent writers
-    if (was_open and isValidFd(self.stream.socket.handle)) {
-        self.stream.close(self.io);
-    }
+    // 4. Full close -- io_task exited, no concurrent reassignment.
+    self.closeIfOpen();
 
     // 5. Cancel callback task and free event queue
     // SAFETY: Set event_queue = null BEFORE canceling to signal callback_task
@@ -4018,7 +4030,7 @@ fn bufferPendingPublish(
 
     // Write payload length
     var len_buf: [10]u8 = undefined;
-    const len_str = std.fmt.bufPrint(&len_buf, "{d}", .{payload.len}) catch {
+    const len_str = std.mem.print(&len_buf, "{d}", .{payload.len}) catch {
         return error.EncodingFailed;
     };
     try writer.writeAll(len_str);
@@ -4050,19 +4062,24 @@ pub fn cleanupForReconnect(self: *Client) void {
     // Wait for in-flight main-thread writes.
     // State is already .disconnected -- no new
     // writes will start (canSend() returns false).
-    self.write_mutex.lock(self.io) catch {
-        self.stream.close(self.io);
-        self.tls_client = null;
-        self.active_reader = &self.reader.interface;
-        self.active_writer = &self.writer.interface;
-        return;
-    };
-    self.stream.close(self.io);
+    const write_locked = if (self.write_mutex.lock(self.io))
+        true
+    else |_|
+        false;
+
+    // If write_mutex acquisition was cancelled we still proceed:
+    // state == .disconnected blocks any new writes, and an in-flight
+    // write hitting the closing fd will fail at the syscall. The
+    // stream close itself is serialized under stream_mutex by
+    // closeIfOpen, so the unprotected reader/writer resets below are
+    // only racing with writers that canSend() has already rejected.
+    self.closeIfOpen();
     self.tls_client = null;
     // Reset to raw TCP to avoid dangling TLS pointers
     self.active_reader = &self.reader.interface;
     self.active_writer = &self.writer.interface;
-    self.write_mutex.unlock(self.io);
+
+    if (write_locked) self.write_mutex.unlock(self.io);
 }
 
 /// Attempt connection to a single server.
@@ -4080,9 +4097,19 @@ pub fn tryConnect(
         server.getUrl(),
     );
 
-    // Connect
-    self.stream = try connectToHost(self.io, raw_host, port);
-    errdefer self.stream.close(self.io);
+    // Connect, then atomically install the new stream so deinit/drain
+    // see a consistent (handle, stream_open) pair.
+    const new_stream = try connectToHost(self.io, raw_host, port);
+    {
+        self.stream_mutex.lockUncancelable(self.io);
+        defer self.stream_mutex.unlock(self.io);
+        self.stream = new_stream;
+        self.stream_open = true;
+    }
+    // errdefer MUST follow the lock block directly: no error-returning
+    // operations may be inserted between them, or new_stream would
+    // leak after stream_open=true but before the errdefer registers.
+    errdefer self.closeIfOpen();
 
     // Set TCP_NODELAY
     const enable: u32 = 1;
@@ -4090,7 +4117,7 @@ pub fn tryConnect(
         std.posix.setsockopt(
             self.stream.socket.handle,
             std.posix.IPPROTO.TCP,
-            std.posix.TCP.NODELAY,
+            defaults.Posix.tcp_nodelay,
             std.mem.asBytes(&enable),
         ) catch {};
     }

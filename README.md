@@ -19,7 +19,7 @@ Subscribes to NATS subjects with `=NATS.SUB("subject")` to stream published mess
 ## Features
 
 - **Single small binary** `.xll` file. Just open it in Excel, or install.
-- **Built on [nats.zig](https://github.com/nats-io/nats.zig)** via the [AlexJReid fork](https://github.com/AlexJReid/nats.zig) of nats.zig
+- **Built on [nats.zig](https://github.com/nats-io/nats.zig)** (vendored under `vendor/nats.zig/`)
 - **Supports PUB snd SUB**, with more on the way.
 - **No .NET framework dependencies, no COM setup, just run it** The RTD server registers itself to `HKCU` on load, no admin rights needed.
 - **Custom Excel RTD wrapper functions** like `=NATS.SUB("prices.gbp")` so users never need to think about raw `=RTD(...)` syntax. You can create your own wrapper functions to your subjects, i.e. building a subject string based on multiple, documented parameters.
@@ -119,10 +119,9 @@ zig build --release=safe
 
 The XLL will be output to `zig-out/lib/zigxll-connectors-nats.xll`.
 
-`nats.zig` is fetched from the [AlexJReid fork](https://github.com/AlexJReid/nats.zig),
-tagged `v0.1.0-alexjreid.1`, which carries the Zig 0.16 Windows support needed
-for the `x86_64-windows-msvc` XLL build. When those changes land upstream, this
-can switch back to a direct `nats-io/nats.zig` dependency.
+`nats.zig` is vendored under `vendor/nats.zig/` with local Zig 0.17 Windows fixes
+needed for the `x86_64-windows-msvc` XLL build. When those changes land upstream,
+this can switch back to a direct `nats-io/nats.zig` dependency.
 
 ## RTD Servers
 
@@ -205,7 +204,7 @@ Returns `#VALUE!` if not connected or publish fails.
 
 ## Architecture
 
-The XLL uses [nats.zig](https://github.com/nats-io/nats.zig), currently via the [AlexJReid fork](https://github.com/AlexJReid/nats.zig). A shared NATS client is created lazily and reused by RTD subscriptions and `NATS.PUB`. Subscription callbacks store the latest value per topic and notify Excel to refresh.
+The XLL uses [nats.zig](https://github.com/nats-io/nats.zig) (vendored under `vendor/nats.zig/`). A shared NATS client is created lazily and reused by RTD subscriptions and `NATS.PUB`. Subscription callbacks store the latest value per topic and notify Excel to refresh.
 
 Key implementation details:
 

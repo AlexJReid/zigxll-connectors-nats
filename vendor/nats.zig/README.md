@@ -1,6 +1,6 @@
 [![CI](https://github.com/nats-io/nats.zig/actions/workflows/ci.yml/badge.svg)](https://github.com/nats-io/nats.zig/actions/workflows/ci.yml)
 [![License Apache 2.0](https://img.shields.io/badge/License-Apache2-blue.svg)](LICENSE)
-![Zig](https://img.shields.io/badge/Zig-0.16.0-orange)
+![Zig](https://img.shields.io/badge/Zig-0.17.0-orange)
 
 <p align="center">
   <img src="logo/logo.png">
@@ -14,7 +14,13 @@
 
 A [Zig](https://ziglang.org/) client for the [NATS messaging system](https://nats.io).
 
-Built on `std.Io`.
+The public API is `std.Io`-idiomatic — `io.async`/futures, `Io.Select`,
+`Io.Queue`, cancellation, mutexes, and timers all work through the
+user-facing surface. Internally the client uses a background I/O thread
+with direct `poll(2)` for low-latency read/write interleaving, which
+currently requires `std.Io.Threaded` as the host runtime; a fully
+evented codepath is blocked on `std.Io.Evented` gaining real network
+read/write support upstream.
 
 > **Pre-1.0** - This library is under active development.
 > Core pub/sub, server-authenticated TLS, JetStream (pull + push
@@ -60,7 +66,7 @@ Zig ports in [doc/nats-by-example](doc/nats-by-example/README.md).
 
 ## Requirements
 
-- Zig 0.16.0 or later
+- Zig 0.17.0 or later
 - NATS server (for running examples and tests)
 
 ## Installation
@@ -603,7 +609,7 @@ while (true) {
 
     // Build response
     var buf: [32]u8 = undefined;
-    const result = std.fmt.bufPrint(&buf, "{d}", .{num * 2}) catch "error";
+    const result = std.mem.print(&buf, "{d}", .{num * 2}) catch "error";
 
     // Send reply (auto-flushed)
     if (req.reply_to) |reply_to| {
