@@ -23,12 +23,12 @@ zig fmt --check src/  # check only (CI-friendly, exits non-zero if unformatted)
 
 The default target is `x86_64-windows-msvc`, producing a Windows XLL. Native Windows builds and macOS/Linux cross-compilation use the same fetch, patch, and build sequence documented in the README.
 
-**Zig version:** 0.16.0
+**Zig version:** 0.17.1
 
 ## Dependencies
 
 - **ZigXLL framework:** Fetched via `build.zig.zon`.
-- **nats.zig:** Vendored under `vendor/nats.zig/`. Wired up in `build.zig.zon` as a `path` dependency. Carries local edits for Zig 0.16 Windows: a few POSIX socket/sleep calls are gated to non-Windows, and `connection/io_task.zig`'s read loop skips `WSAPoll` on Windows. The latter is load-bearing — `std.Io.Threaded` opens sockets via `NtCreateFile` against `\Device\Afd\Endpoint`, so the handle is an NT file handle, not a Winsock `SOCKET`. `WSAPoll` rejects it with `WSAENOTSOCK` (10038), the io_task spins forever, and no inbound bytes are ever delivered to the callback drain. Skipping the poll lets `reader.fillMore()` block on the AFD handle directly (which is what `std.Io` is designed to do); cancellation still works because `client.deinit()` closes the handle.
+- **nats.zig:** Vendored under `vendor/nats.zig/` from `nats-io/nats.zig` (`7f1ad603b6495cb10fed5eee628d845fe214c601`). Wired up in `build.zig.zon` as a `path` dependency. Carries local edits for Zig 0.17 Windows: `src/Client.zig` guards `setsockopt` calls to non-Windows and uses `self.io.sleep(...)` instead of `std.posix.system.nanosleep`, and `src/connection/io_task.zig`'s `pollForData` returns `.has_data` on Windows to skip `WSAPoll`/POSIX polling. The latter is load-bearing — `std.Io.Threaded` opens sockets via `NtCreateFile` against `\Device\Afd\Endpoint`, so the handle is an NT file handle, not a Winsock `SOCKET`. `WSAPoll` rejects it with `WSAENOTSOCK` (10038), the io_task spins forever, and no inbound bytes are ever delivered to the callback drain. Skipping the poll lets `reader.fillMore()` block on the AFD handle directly (which is what `std.Io` is designed to do); cancellation still works because `client.deinit()` closes the handle.
 
 ## Architecture
 
@@ -57,4 +57,4 @@ nats.zig callback subscriptions deliver messages asynchronously. The callback ta
 
 ## CI
 
-GitHub Actions workflow (`.github/workflows/build.yml`) builds on `windows-latest` natively, sets up MSVC and Zig 0.16.0, runs `zig build`, signs the XLL, and uploads it as an artifact.
+GitHub Actions workflow (`.github/workflows/build.yml`) builds on `windows-latest` natively, sets up MSVC and Zig 0.17.1, runs `zig build`, signs the XLL, and uploads it as an artifact.

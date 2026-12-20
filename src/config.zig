@@ -207,7 +207,7 @@ fn loadFromDir(dir: []const u8) ?Config {
 }
 
 fn loadFromFile(path: []const u8) ?Config {
-    const pathz = allocator.dupeZ(u8, path) catch return null;
+    const pathz = allocator.dupeSentinel(u8, path, 0) catch return null;
     defer allocator.free(pathz);
 
     rtd.debugLog("config: trying to open '{s}'", .{pathz});
