@@ -1,5 +1,6 @@
 .DS_Store
-zig-out
-.zig-cache
-.claude
-zig-pkg
+zig-out/
+.zig-cache/
+.claude/
+zig-pkg/
+packages/
